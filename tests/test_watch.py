@@ -208,6 +208,37 @@ class TestScan(WatchBase):
         self.assertFalse(res["warmup"])
         self.assertEqual(len(res["alerts"]), 1)
 
+    def test_warmup_reports_new_address_and_discount_once_without_queueing(self):
+        self.warmup()  # A: 230억
+        pages = {GN: [[art("N1", "37.520000", "127.050000"),
+                       art("A", "37.510000", "127.040000", dealOrWarrantPrc="190억")]]}
+        client = FakeClient(pages, details={"N1": {"divisionName": "강남구", "sectionName": "청담동"}})
+        res = W.scan(self.cfg, now=T0 + timedelta(hours=2), client=client)
+        self.assertTrue(res["warmup"])
+        self.assertEqual(res["alerts"], [])          # 큐 알림은 여전히 없음
+        self.assertEqual(res["pending_total"], 0)
+        self.assertEqual([(i["kind"], i["article_no"]) for i in res["warmup_items"]],
+                         [("new_address", "N1"), ("discount", "A")])
+        self.assertIn("🆕 새주소 · 강남구 청담동", res["warmup_items"][0]["message"])
+        self.assertIn("190억(이전 230억)", res["warmup_items"][1]["message"])
+        for i in res["warmup_items"]:
+            self.assertLessEqual(len(i["message"]), W.MAX_MSG_CHARS)
+        # 일회성 — 다음 틱(워밍업 아님)에는 다시 나오지 않는다
+        client2 = FakeClient({GN: [[art("A", "37.510000", "127.040000", dealOrWarrantPrc="190억")]]})
+        res2 = W.scan(self.cfg, now=T0 + timedelta(hours=2, minutes=10), client=client2)
+        self.assertFalse(res2["warmup"])
+        self.assertNotIn("warmup_items", res2)
+        self.assertEqual(res2["alerts"], [])
+
+    def test_warmup_items_respect_alert_cap(self):
+        self.warmup()
+        self.cfg.watch.max_alerts_per_tick = 1
+        pages = {GN: [[art("N1", "37.520000", "127.050000"), art("N2", "37.530000", "127.060000")]]}
+        res = W.scan(self.cfg, now=T0 + timedelta(hours=2), client=FakeClient(pages))
+        self.assertTrue(res["warmup"])
+        self.assertEqual(res["new_addresses"], 2)
+        self.assertEqual([i["article_no"] for i in res["warmup_items"]], ["N1"])
+
     def test_blocked_pauses_and_notifies_once(self):
         self.warmup()
         t1 = T0 + timedelta(minutes=10)

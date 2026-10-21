@@ -493,9 +493,17 @@ def _scan_locked(cfg, ws: WatchStore, now: datetime, client) -> dict:
     ws.register_locations(incoming, now_ts)
 
     queued = 0
+    warmup_items: list[dict] = []
     if warmup:
-        log.info("워밍업(직전 스캔 %s) — 기록만, 알림 없음: 새 매물 %d / 새 주소 %d / 가격인하 %d",
+        log.info("워밍업(직전 스캔 %s) — 큐 알림 없음, 일회성 보고만: 새 매물 %d / 새 주소 %d / 가격인하 %d",
                  last or "없음", len(new_items), len(new_addr), len(discount_hits))
+        # 워밍업은 큐(watch_alerts)에 넣지 않는다. 이번 스캔에서 찾은 새 주소·가격인하는
+        # 상세를 버리지 않고 warmup_items 로 한 번만 돌려준다(재발송·ack 없음, 상한 적용).
+        batch = [("new_address", it) for it in new_addr] + [("discount", it) for it in discount_hits]
+        for kind, it in batch[:w.max_alerts_per_tick]:
+            _fill_dong(client, it)
+            warmup_items.append({"kind": kind, "article_no": it["article_no"],
+                                 "message": format_message(it, kind=kind)})
     else:
         for it in new_addr:
             _fill_dong(client, it)
@@ -526,9 +534,10 @@ def _scan_locked(cfg, ws: WatchStore, now: datetime, client) -> dict:
     log.info("스캔 완료: 구 %d개, 새 매물 %d, 새 주소 %d, 가격인하 %d, 알림 추가 %d%s",
              len(gus), len(new_items), len(new_addr), len(discount_hits), queued,
              " (워밍업)" if warmup else "")
+    extra = {"warmup_items": warmup_items} if warmup else {}
     return _result(ws, w, now, warmup=warmup, scanned=len(gus),
                    new_listings=len(new_items), new_addresses=len(new_addr),
-                   discounts=len(discount_hits), queued=queued, **vum)
+                   discounts=len(discount_hits), queued=queued, **extra, **vum)
 
 
 def ack(cfg, ids, now: datetime | None = None) -> dict:

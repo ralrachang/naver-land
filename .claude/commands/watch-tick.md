@@ -20,13 +20,16 @@ stdout 의 마지막 줄이 JSON 이다. ssh 오류·JSON 파싱 실패면 `❌ 
 `ok:false` 여도 `alerts` 가 있으면(차단 안내 등) 3~4단계를 수행한다.
 
 ## 3. 카톡 발송
-`alerts` 가 비어 있으면 5단계로.
+보낼 대상: `alerts` 의 항목들. 그리고 `warmup:true` 이면 `warmup_items` 의 항목들도 함께(= 첫 호출 때 이번 스캔에서
+찾은 새 주소·가격인하를 한 번 보고하는 것. 큐 알림이 아니라 `id` 가 없고 ack 대상이 아니다).
+둘 다 비어 있거나 없으면 5단계로.
 각 항목의 `message` 를 **한 글자도 바꾸지 말고** `mcp__claude_ai_PlayMCP__KakaotalkChat-MemoChat` 의 `message` 로 보낸다
 (도구가 안 보이면 먼저 ToolSearch `select:mcp__claude_ai_PlayMCP__KakaotalkChat-MemoChat`). 순서대로 하나씩.
 요약·번역·이모지 추가·줄바꿈 변경 금지. 도구가 오류를 돌려준 항목은 "실패"로 기록한다.
+`warmup_items` 는 실패해도 재시도되지 않는다(실패 건수만 보고에 적는다).
 
 ## 4. 발송 완료 처리(ack)
-성공한 항목의 `id` 만 쉼표로 모아서:
+`alerts` 항목 중 성공한 것의 `id` 만(`warmup_items` 는 제외) 쉼표로 모아서:
 ```
 ssh -o BatchMode=yes -o ConnectTimeout=15 sise-vps "cd /opt/naver-land && python3 watch.py --ack 12,13"
 ```
@@ -34,6 +37,6 @@ ssh -o BatchMode=yes -o ConnectTimeout=15 sise-vps "cd /opt/naver-land && python
 
 ## 5. 한 줄 보고
 - 정상: `HH:MM 스캔 · 신규 N건 · 새 주소 M곳 · 할인 P건 · 밸류맵 V건 · 카톡 K건 발송` (V = JSON 의 vum_new+vum_added, 없으면 0. 실패가 있으면 ` · 실패 F`, `vum_error` 가 있으면 ` · 밸류맵 오류` 추가)
-- `warmup:true`: `HH:MM 워밍업(기록만, 알림 없음) · 신규 N건`
+- `warmup:true`: `HH:MM 워밍업 · 신규 N건 · 새 주소 M곳 · 할인 P건 · 카톡 K건 발송` (K = 성공한 `warmup_items` 수. 실패가 있으면 ` · 실패 F`)
 - `skipped`: `HH:MM 건너뜀(<skipped 값>)`
 - `error`: `❌ HH:MM <error 값>` (+ 보낸 안내가 있으면 ` · 안내 카톡 발송`)
