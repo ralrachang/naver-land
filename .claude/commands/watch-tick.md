@@ -37,6 +37,6 @@ ssh -o BatchMode=yes -o ConnectTimeout=15 sise-vps "cd /opt/naver-land && python
 
 ## 5. 한 줄 보고
 - 정상: `HH:MM 스캔 · 신규 N건 · 새 주소 M곳 · 할인 P건 · 밸류맵 V건 · 카톡 K건 발송` (V = JSON 의 vum_new+vum_added, 없으면 0. 실패가 있으면 ` · 실패 F`, `vum_error` 가 있으면 ` · 밸류맵 오류` 추가)
-- `warmup:true`: `HH:MM 워밍업 · 신규 N건 · 새 주소 M곳 · 할인 P건 · 카톡 K건 발송` (K = 성공한 `warmup_items` 수. 실패가 있으면 ` · 실패 F`)
+- `warmup:true`: `HH:MM 워밍업 · 신규 N건 · 새 주소 M곳 · 할인 P건 · 밸류맵 V건 · 카톡 K건 발송` (K = 성공한 `warmup_items` 와 `alerts` 의 합 — 밸류맵 새 주소는 첫 틱에도 `alerts` 로 온다. V 와 ` · 밸류맵 오류` 는 정상과 같음. 실패가 있으면 ` · 실패 F`)
 - `skipped`: `HH:MM 건너뜀(<skipped 값>)`
 - `error`: `❌ HH:MM <error 값>` (+ 보낸 안내가 있으면 ` · 안내 카톡 발송`)

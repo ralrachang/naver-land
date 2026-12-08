@@ -47,13 +47,15 @@ class DeployCfg:
 class WatchCfg:
     """🔔 새 주소 실시간 감시기(watch.py) 설정. 요청 간격은 [crawl] 값을 재사용."""
     max_pages: int = 5            # 구당 최대 페이지(이미 본 매물이 있는 페이지에서 중단)
-    gap_reset_min: int = 60       # 직전 스캔이 이보다 오래됐으면 워밍업(기록만, 알림 없음)
+    gap_reset_min: int = 60       # 직전 스캔이 이보다 오래됐으면 워밍업(네이버만, 큐 알림 없음)
     alert_ttl_min: int = 180      # 이 시간 넘게 못 보낸 알림은 폐기
     max_alerts_per_tick: int = 15  # 한 번에 내보낼 알림 상한(홍수 방지)
     block_pause_min: int = 30     # 403/429 차단 감지 시 휴식
     discount_pct: int = 15        # 💰 이미 아는 매물의 가격이 직전 대비 이 %만큼 떨어지면 알림
     vum_enabled: bool = True      # 🏢 밸류맵(valueupmap.com) 신규 매물도 같은 틱에서 감시
     vum_size: int = 40            # 구당 최신순 조회 건수(이미 본 id 는 건너뜀)
+    vum_interval_min: int = 30    # 밸류맵은 이 간격으로만 조회(5분 틱마다 25요청은 차단을 부른다)
+    vum_block_pause_min: int = 60  # 밸류맵 403/429 시 요청 중단 시간(남은 구도 부르지 않음)
 
 
 @dataclass

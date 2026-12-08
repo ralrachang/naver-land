@@ -33,18 +33,20 @@ new_location_window_days = 2      # 🆕 새 주소를 최근 N일 수집분까�
                                   # 정상 수집(run) 배치만 인정 → --rebaseline 백필은 새주소로 안 뜸.
 
 [watch]
-# 🔔 새 주소 실시간 감시기(watch.py). 이 PC의 Claude Code `/watch`(= /loop 10m /watch-tick)가
-# 10분마다 SSH로 `--scan`을 부르고, 새 주소 알림을 카톡 나와의 채팅(PlayMCP)으로 보낸다.
+# 🔔 새 주소 실시간 감시기(watch.py). 이 PC의 Claude Code `/watch`(= /loop 5m /watch-tick)가
+# 5분마다 SSH로 `--scan`을 부르고, 새 주소 알림을 카톡 나와의 채팅(PlayMCP)으로 보낸다.
 # 구(區) 단위 최신순 조회라 서울 한 바퀴가 25요청(약 40초). 요청 간격은 [crawl] 값 재사용.
 max_pages = 5                     # 구당 최대 페이지(이미 본 매물이 있는 페이지에서 중단)
-gap_reset_min = 60                # 직전 스캔이 이보다 오래됐으면 워밍업(기록만, 알림 없음).
-                                  # 아침 첫 틱은 조용하고 두 번째 틱부터 알림 — 밤새 매물은 09시 홈페이지가 보여줌.
-alert_ttl_min = 180               # 이 시간 넘게 못 보낸 알림은 폐기(루프가 꺼져 있던 동안 쌓인 것 방지)
+gap_reset_min = 60                # 직전 스캔이 이보다 오래됐으면 워밍업(네이버만: 큐 알림 없이 한 번 보고).
+                                  # 밤새 매물은 09시 홈페이지가 보여줌. 밸류맵 새 주소는 첫 틱에도 알림.
+alert_ttl_min = 180               # 이 시간 넘게 못 보낸 알림은 폐기(루프가 꺼져 있던 동안 쌓인 것 방지). 밸류맵 제외
 max_alerts_per_tick = 15          # 한 번에 내보낼 알림 상한(홍수 방지, 나머지는 다음 틱)
 block_pause_min = 30              # 403/429 차단 감지 시 휴식(안내 카톡 하루 1회)
 discount_pct = 15                 # 💰 이미 아는 매물의 가격이 직전 대비 이 %만큼 떨어지면 카톡 알림
 vum_enabled = true                # 🏢 밸류맵 신규 매물(건물 단위)도 같은 틱에서 감시 → 카톡
 vum_size = 40                     # 밸류맵 구당 최신순 조회 건수(구 25요청, 이미 본 주소(pnu)는 알리지 않음)
+vum_interval_min = 30             # 밸류맵은 30분마다만 조회. 5분마다 25요청 → 2026-12-08 VPS IP 차단(403)
+vum_block_pause_min = 60          # 밸류맵 403/429 시 남은 구를 부르지 않고 60분간 요청 중단(그 뒤 1건으로 재확인)
 
 [deploy]
 enabled = false                   # true면 git push 수행. VPS에서 GH_TOKEN 설정 후 켜기

@@ -7,7 +7,7 @@
     python3 watch.py --vum-seed      # 밸류맵 전체 주소 이력 1회 시딩(알림 없음, 수 분 소요)
     python3 watch.py --scan --verbose   # 로그를 stderr 에도
 
-이 PC 의 Claude Code 에서 `/watch`(= /loop 10m /watch-tick) 가 SSH 로 이 명령을 부른다.
+이 PC 의 Claude Code 에서 `/watch`(= /loop 5m /watch-tick) 가 SSH 로 이 명령을 부른다.
 """
 from __future__ import annotations
 

@@ -7,10 +7,12 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app import watch as W  # noqa: E402
+from app import watch_vum  # noqa: E402
 from app.client import BlockedError, NaverLandError  # noqa: E402
 from app.config import Config, CrawlCfg, DeployCfg, SiteCfg, WatchCfg  # noqa: E402
 from app.store import Store  # noqa: E402
@@ -105,6 +107,103 @@ class TestGuList(unittest.TestCase):
     def test_missing_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(W.gu_list(Path(tmp) / "none.json"), [])
+
+
+def vgrp(pnu):
+    return {"id": int(pnu[-4:]), "pnu": pnu, "shortAddress": "강남구 역삼동",
+            "price": 9_800_000_000, "itemCount": 1}
+
+
+class TestVumFirstTick(WatchBase):
+    """밸류맵 새 주소는 그날 첫 틱(워밍업)에서도 알린다 — 기록만 하면 다시는 알려지지 않는다."""
+
+    A, B, C = "1168010100100010001", "1168010100100020002", "1168010100100030003"
+
+    def setUp(self):
+        super().setUp()
+        self.cfg.watch.vum_enabled = True
+        self.cfg.watch.vum_interval_min = 0     # 5분 간격 틱마다 밸류맵도 도는 상황을 본다
+        sleep = mock.patch.object(watch_vum.time, "sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+        with mock.patch.object(watch_vum, "fetch_gu_all", return_value=[vgrp(self.A)]):
+            W.vum_seed(self.cfg, now=T0)
+
+    def vscan(self, when, pnus, fail=()):
+        """pnus: 강남구의 밸류맵 최신순 목록. 실제 API 처럼 앞에서 size 개만 돌려준다."""
+        def fetch(code, size):
+            if code in fail:
+                raise RuntimeError("timeout")
+            return [vgrp(p) for p in pnus][:size] if code == GN else []
+        with mock.patch.object(watch_vum, "fetch_gu", side_effect=fetch) as spy:
+            res = W.scan(self.cfg, now=when, client=FakeClient())
+        self.sizes = {c.args[0]: c.args[1] for c in spy.call_args_list}
+        return res
+
+    def test_vum_runs_every_30_min_and_block_does_not_stop_naver(self):
+        self.cfg.watch.vum_interval_min = 30
+        self.vscan(T0, [self.A])
+        self.assertEqual(len(self.sizes), 2)
+        res = self.vscan(T0 + timedelta(minutes=5), [self.A, self.B])
+        self.assertEqual(self.sizes, {})                       # 30분 안이면 밸류맵 0요청
+        self.assertNotIn("vum_error", res)
+
+        def blocked(code, size):
+            raise watch_vum.VumBlocked(code, 403)
+        with mock.patch.object(watch_vum, "fetch_gu", side_effect=blocked) as spy:
+            res = W.scan(self.cfg, now=T0 + timedelta(minutes=30), client=FakeClient())
+        self.assertEqual(spy.call_count, 1)
+        self.assertTrue(res["ok"])                             # 네이버 결과는 그대로 나간다
+        self.assertIn("차단(HTTP 403)", res["vum_error"])
+
+    def test_failed_district_keeps_wide_window_until_it_succeeds(self):
+        self.cfg.watch.vum_size = 1
+        self.vscan(T0, [self.A])
+        next_day = T0 + timedelta(days=1)
+        self.vscan(next_day, [self.A, self.B], fail={GN})        # 첫 틱에 강남구만 실패
+        res = self.vscan(next_day + timedelta(minutes=5), [self.A, self.B])
+        self.assertEqual([a["article_no"] for a in res["alerts"]], [self.B])
+        self.assertEqual(self.sizes, {GN: 200, SC: 1})
+
+    def test_unsent_vum_alert_is_not_expired(self):
+        self.cfg.watch.max_alerts_per_tick = 1
+        self.vscan(T0, [self.B, self.C])                          # 못 보낸 채 세션 종료
+        res = self.vscan(T0 + timedelta(days=1), [self.B, self.C])
+        self.assertEqual([a["article_no"] for a in res["alerts"]], [self.B])
+        self.assertEqual((res["pending_total"], res["expired"]), (2, 0))
+
+    def test_first_tick_after_gap_looks_past_the_normal_window(self):
+        self.cfg.watch.vum_size = 1
+        self.vscan(T0, [self.A])
+        # 밤새 광고 갱신(A)이 위를 덮어 새 주소 B 는 평소 조회 범위 밖에 있다
+        next_day = T0 + timedelta(days=1)
+        res = self.vscan(next_day, [self.A, self.B])
+        self.assertEqual([a["article_no"] for a in res["alerts"]], [self.B])
+        self.assertEqual(self.sizes, {GN: 200, SC: 200})
+        self.vscan(next_day + timedelta(minutes=5), [self.A, self.B])
+        self.assertEqual(self.sizes, {GN: 1, SC: 1})      # 평소 틱은 vum_size 그대로
+
+    def test_first_tick_after_gap_alerts_new_address_once(self):
+        self.vscan(T0, [self.A])                          # 어제 틱: 아는 주소뿐
+        next_day = T0 + timedelta(days=1)
+        res = self.vscan(next_day, [self.B, self.A])      # 밤새 B 가 올라온 다음 날 첫 틱
+        self.assertTrue(res["warmup"])
+        self.assertEqual([(a["kind"], a["article_no"]) for a in res["alerts"]],
+                         [("vum_new", self.B)])
+        self.assertEqual((res["vum_new"], res["vum_queued"]), (1, 1))
+        W.ack(self.cfg, [res["alerts"][0]["id"]], now=next_day)
+        res = self.vscan(next_day + timedelta(minutes=5), [self.B, self.A])
+        self.assertEqual(res["alerts"], [])
+
+    def test_first_tick_overflow_is_carried_to_next_tick(self):
+        self.cfg.watch.max_alerts_per_tick = 1
+        res = self.vscan(T0, [self.B, self.C])
+        self.assertTrue(res["warmup"])
+        self.assertEqual(([a["article_no"] for a in res["alerts"]], res["pending_total"]),
+                         ([self.B], 2))
+        W.ack(self.cfg, [res["alerts"][0]["id"]], now=T0)
+        res = self.vscan(T0 + timedelta(minutes=5), [self.B, self.C])
+        self.assertEqual([a["article_no"] for a in res["alerts"]], [self.C])
 
 
 class TestScan(WatchBase):

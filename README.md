@@ -125,13 +125,13 @@ docker run --rm -e GH_TOKEN=$GH_TOKEN -v $PWD/data:/opt/naver-land/data naver-la
 
 ---
 
-## 🔔 새 주소 실시간 카톡 알림 (업무 시간, 10분 간격)
+## 🔔 새 주소 실시간 카톡 알림 (업무 시간, 5분 간격)
 
-하루 3회 수집과 별개로, **새 주소 매물이 뜨면 10분 안에 카카오톡 나와의 채팅으로 링크**를 받는다.
+하루 3회 수집과 별개로, **새 주소 매물이 뜨면 5분 안팎에 카카오톡 나와의 채팅으로 링크**를 받는다.
 설계: `docs/superpowers/specs/2026-09-02-kakao-realtime-alert-design.md`.
 
 ```
-[이 PC · Claude Code]  /watch  (= /loop 10m /watch-tick)
+[이 PC · Claude Code]  /watch  (= /loop 5m /watch-tick)
    │ ssh sise-vps "python3 watch.py --scan"   ──►  [VPS] app/watch.py  (구 단위 최신순 25요청 ≈ 40초)
    │ ◄── JSON {alerts:[{id, message}], ...}         ├ data/watch.db      감시기 자체 DB
    │ 카톡 나에게 보내기(PlayMCP MemoChat) × N        └ data/listings.db   읽기 전용(seen_locations)
@@ -140,12 +140,18 @@ docker run --rm -e GH_TOKEN=$GH_TOKEN -v $PWD/data:/opt/naver-land/data naver-la
 
 **쓰는 법(매일 아침)**
 1. 이 프로젝트 폴더에서 Claude Code 를 열고 `/watch` 입력. (PlayMCP 커넥터가 연결된 계정이어야 한다.)
-2. 첫 틱은 **워밍업**(큐 알림 없음). 대신 그 스캔에서 찾은 새 주소·가격인하를 `warmup_items` 로 **한 번만** 보고(카톡 발송, ack 없음, 한 틱 상한 `max_alerts_per_tick`). 두 번째 틱(10분 뒤)부터 새로 뜨는 새 주소가 오면 카톡이 온다.
+2. 첫 틱은 **워밍업**(네이버는 큐 알림 없음). 대신 그 스캔에서 찾은 새 주소·가격인하를 `warmup_items` 로 **한 번만** 보고(카톡 발송, ack 없음, 한 틱 상한 `max_alerts_per_tick`). 두 번째 틱(5분 뒤)부터 새로 뜨는 새 주소가 오면 카톡이 온다.
 3. 08:00~17:00 밖의 틱은 자동으로 건너뛴다. 끝낼 땐 세션을 닫으면 된다(VPS 쪽은 루프가 부를 때만 돈다).
 
 **판정** — "새 주소" = 좌표(1.1m 지터 병합)가 홈페이지 DB의 `seen_locations` 에도, 감시기의
 `watch_locations` 에도 없는 건물. 같은 스캔에서 같은 새 건물의 두 번째 매물은 알리지 않는다.
 직전 스캔이 `gap_reset_min`(60분) 넘게 지났으면 다시 워밍업(밤새·주말 누적 홍수 방지).
+🏢 밸류맵 새 주소에는 워밍업이 없다 — 첫 틱에도 대기열에 넣어 ack·재발송하고, 상한을 넘는 분은 다음 틱에 보낸다
+(주소를 기록만 하고 넘기면 다시는 알려지지 않기 때문). 공백 뒤 첫 틱은 구당 200건을 조회해 밤새·주말에
+올라온 분량까지 본다(평소 틱은 `vum_size` 40건).
+밸류맵은 5분 틱마다가 아니라 `vum_interval_min`(30분)마다만 조회한다(2026-12-08, 5분마다 25요청을 보내다 VPS IP가
+403으로 막힘). 403/429를 받으면 남은 구는 부르지 않고 `vum_block_pause_min`(60분) 동안 요청하지 않는다. 그 뒤
+1건으로 다시 확인하고, 그동안 틱 보고에는 `밸류맵 오류`가 붙는다. 네이버 감시는 영향받지 않는다.
 
 **메시지(≤200자, 감시기가 완성본을 만들고 Claude 는 그대로 전달)**
 ```
@@ -162,7 +168,7 @@ python3 watch.py --scan --verbose         # 한 바퀴(로그를 stderr 에도)
 python3 watch.py --ack 12,13              # 발송 완료 처리
 ```
 차단(403/429)이 감지되면 `block_pause_min`(30분) 쉬고 안내 카톡을 하루 1회 보낸다.
-`alert_ttl_min`(180분) 넘게 못 보낸 알림은 폐기, 한 틱에 최대 `max_alerts_per_tick`(15)건.
+`alert_ttl_min`(180분) 넘게 못 보낸 알림은 폐기(밸류맵 새 주소는 보낼 때까지 남김), 한 틱에 최대 `max_alerts_per_tick`(15)건.
 설정은 `config.toml [watch]`, 명령 절차는 `.claude/commands/watch-tick.md`.
 
 ---
@@ -197,7 +203,7 @@ config.toml         설정
 run.py              엔트리포인트(하루 3회 수집·사이트 생성)
 watch.py            🔔 새 주소 실시간 감시기 CLI(--scan/--ack/--status)
 app/                config·client·regions·crawler·store·generate·deploy·pipeline·watch
-.claude/commands/   /watch(10분 루프 시작), /watch-tick(스캔→카톡 발송→ack 절차)
+.claude/commands/   /watch(5분 루프 시작), /watch-tick(스캔→카톡 발송→ack 절차)
 data/               regions.json(지역캐시), listings.db(SQLite), watch.db(감시기)
 site/               생성물(index.html, data.json) → GitHub Pages로 배포
 logs/               실행 로그

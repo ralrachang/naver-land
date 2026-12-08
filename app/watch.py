@@ -197,8 +197,10 @@ class WatchStore:
 
     def expire(self, ttl_min: int, now: datetime) -> int:
         cutoff = (now - timedelta(minutes=ttl_min)).strftime(TS)
+        # vum_new 는 폐기하지 않는다: 주소를 이미 '본 것'으로 기록해서 버리면 다시 알려지지 않는다.
         cur = self.conn.execute(
-            "UPDATE watch_alerts SET expired=1 WHERE sent_at IS NULL AND expired=0 AND created_at < ?",
+            "UPDATE watch_alerts SET expired=1 WHERE sent_at IS NULL AND expired=0 AND created_at < ? "
+            "AND kind != 'vum_new'",
             (cutoff,))
         self.conn.commit()
         return cur.rowcount
@@ -517,16 +519,10 @@ def _scan_locked(cfg, ws: WatchStore, now: datetime, client) -> dict:
     ws.prune_seen(SEEN_KEEP_DAYS, now)
     vum: dict = {}
     if w.vum_enabled:
-        vum_last = ws.get_state("vum_last_scan_at")
-        vum_warm = True
-        if vum_last:
-            try:
-                vum_warm = (now - datetime.strptime(vum_last, TS)) > timedelta(minutes=w.gap_reset_min)
-            except ValueError:
-                vum_warm = True
         try:
-            vum = watch_vum.scan(ws, gus, int(w.vum_size), now_ts, vum_warm)
-            ws.set_state("vum_last_scan_at", now_ts)
+            vum = watch_vum.scan(ws, gus, int(w.vum_size), now_ts, w.gap_reset_min,
+                                 interval_min=int(w.vum_interval_min),
+                                 block_pause_min=int(w.vum_block_pause_min))
             queued += vum["vum_queued"]
         except Exception as e:  # 밸류맵 장애가 네이버 감시를 막지 않게 격리
             log.exception("밸류맵 스캔 실패: %s", e)
@@ -559,6 +555,8 @@ def status(cfg, now: datetime | None = None) -> dict:
         return {"ok": True, "time": now.strftime(TS),
                 "last_scan_at": ws.get_state("last_scan_at"),
                 "blocked_until": ws.get_state("blocked_until"),
+                "vum_blocked_until": ws.get_state("vum_blocked_until"),
+                "vum_last_try_at": ws.get_state("vum_last_try_at"),
                 "pending_total": ws.pending_count(),
                 "sent_today": ws.sent_on(now.strftime("%Y-%m-%d")),
                 "seen_total": len(ws.seen_ids()),

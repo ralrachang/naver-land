@@ -12,12 +12,17 @@ from __future__ import annotations
 import json
 import logging
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta
 
 log = logging.getLogger("naver_land.watch.vum")
 
 API = "https://www.valueupmap.com/api/plus/item-groups"
+# 밤새·주말 공백 뒤 첫 틱의 구당 조회 건수. 평소 vum_size(40)로는 그 사이 올라온 분량을 다 못 본다
+# (2026-12-01 실측: 전날 17시 이후 강남구 61건, 직전 금요일 17시 이후 104건).
+GAP_SIZE = 200
 DETAIL_URL = "https://www.valueupmap.com/properties/rental-items/{pnu}?dealType=SALES"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124 Safari/537.36")
@@ -35,6 +40,17 @@ CREATE TABLE IF NOT EXISTS vum_seen (
 """
 
 
+class VumBlocked(RuntimeError):
+    """403/429: 밸류맵(CloudFront)이 이 서버 IP를 막았다. 다시 시도해도 더 오래 막힐 뿐이라 바로 멈춘다.
+
+    2026-12-08 실측: VPS에서는 `403 Request blocked`, 같은 시각 다른 IP에서는 200이었다.
+    """
+
+    def __init__(self, code: str, status: int):
+        super().__init__(f"{code}: HTTP {status}")
+        self.status = status
+
+
 def _get_page(code: str, size: int, page: int, timeout: int = 20, retries: int = 2) -> dict:
     q = urllib.parse.urlencode({
         "areaUnitType": "PYEONG", "dealTypes": "SALES", "districtCode": code,
@@ -47,14 +63,19 @@ def _get_page(code: str, size: int, page: int, timeout: int = 20, retries: int =
                                          headers={"User-Agent": UA, "Accept": "application/json"})
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 429):
+                raise VumBlocked(code, e.code) from e
+            last = e
         except Exception as e:  # noqa: BLE001
             last = e
+        if i < retries:
             time.sleep(1.5 * (i + 1))
     raise RuntimeError(f"{code}: {last}")
 
 
-def fetch_gu(code: str, size: int, timeout: int = 20, retries: int = 2) -> list[dict]:
-    """구의 최신순 첫 페이지."""
+def fetch_gu(code: str, size: int, timeout: int = 15, retries: int = 1) -> list[dict]:
+    """구의 최신순 첫 페이지. 틱 경로라 재시도·대기를 짧게 둔다(스캔 전체가 240초 안에 끝나야 한다)."""
     return _get_page(code, size, 0, timeout, retries).get("contents") or []
 
 
@@ -130,6 +151,8 @@ def seed(ws, gus, now_ts: str, size: int = 200, sleep_sec: float = 0.5) -> dict:
     for code, name in gus:
         try:
             contents = fetch_gu_all(code, size, sleep_sec)
+        except VumBlocked:
+            raise   # 막혔으면 남은 구도 막혀 있다. 시딩은 표시 없이 끝나고 나중에 다시 돌리면 된다
         except Exception as e:  # noqa: BLE001
             failed.append(name)
             log.warning("밸류맵 시딩 실패 %s(%s): %s", name, code, e)
@@ -148,26 +171,77 @@ def seed(ws, gus, now_ts: str, size: int = 200, sleep_sec: float = 0.5) -> dict:
     return {"ok": True, "gus": len(gus), "groups": total, "pnu_total": n}
 
 
-def scan(ws, gus, size: int, now_ts: str, warmup: bool, sleep_sec: float = 1.0) -> dict:
-    """ws: watch.WatchStore. 알림은 ws.add_alert 로 큐에 넣는다(warmup 이면 기록만).
+def _stale(last: str | None, now_ts: str, gap_min: int) -> bool:
+    """마지막 성공 조회가 없거나 gap_min 분보다 오래됐으면 True."""
+    if not last:
+        return True
+    fmt = "%Y-%m-%d %H:%M:%S"
+    return datetime.strptime(now_ts, fmt) - datetime.strptime(last, fmt) > timedelta(minutes=gap_min)
+
+
+MAX_FAIL_STREAK = 3   # 연속 이만큼 구가 실패하면(시간초과 등 403이 아닌 차단 모양) 이번 회차를 접는다
+
+
+def scan(ws, gus, size: int, now_ts: str, gap_min: int = 60, sleep_sec: float = 1.0,
+         interval_min: int = 0, block_pause_min: int = 60, budget_sec: float = 90) -> dict:
+    """ws: watch.WatchStore. 알림은 ws.add_alert 로 큐에 넣는다.
+
+    구마다 마지막 성공 조회가 gap_min 분보다 오래됐으면 그 구만 GAP_SIZE 건을 본다(실패한 구는
+    성공할 때까지 넓게 본다).
 
     '새 주소' = 지금까지 한 번도 본 적 없는 pnu. 그룹 id 는 광고가 갱신될 때마다 새로 붙어 신규 판정에
     쓸 수 없다. 시딩(`--vum-seed`)이 끝나기 전에는 이력이 불완전하므로 기록만 하고 알리지 않는다.
+    네이버와 달리 워밍업(긴 공백 뒤 첫 틱)이 없다: 여기서 pnu 를 기록하고 알리지 않으면 다시는
+    알려지지 않는다. 한꺼번에 많이 쌓이면 대기열이 max_alerts_per_tick 씩 나눠 내보낸다.
+
+    호출 빈도: 직전 조회 시도가 interval_min 분 안이면 건너뛴다(0 이면 매번). 403/429 를 받으면
+    남은 구를 부르지 않고 멈춘 뒤 block_pause_min 분 쉰다. 쉬는 동안에는 요청을 한 건도 보내지 않는다.
+    budget_sec 이 지나거나 MAX_FAIL_STREAK 구가 연달아 실패해도 이번 회차를 접는다(네이버 결과까지
+    240초 안에 돌려줘야 한다). 못 본 구는 마지막 성공이 오래됐으니 다음 회차에 넓게 본다.
     """
     ws.conn.executescript(SCHEMA)
     seeded = bool(ws.get_state("vum_pnu_seeded"))
+    idle = {"vum_new": 0, "vum_added": 0, "vum_queued": 0, "vum_failed": 0, "vum_seeded": seeded}
+    until = ws.get_state("vum_blocked_until")
+    if until and now_ts < until:
+        log.info("밸류맵 차단 휴식 중(%s까지) — 건너뜀", until)
+        return {**idle, "vum_error": f"밸류맵 차단 휴식 중({until[11:16]}까지)"}
+    last_try = ws.get_state("vum_last_try_at")
+    # 5분 틱이 몇 초씩 밀려도 30분 주기가 35분으로 늘지 않게 1분 여유를 둔다
+    if interval_min > 0 and not _stale(last_try, now_ts, interval_min - 1):
+        return {**idle, "vum_skipped": f"interval {interval_min}m"}
+    ws.set_state("vum_last_try_at", now_ts)
     known = {r[0] for r in ws.conn.execute("SELECT pnu FROM vum_pnu")}
     new_groups: list[dict] = []
     skipped_old = 0
     found: set[str] = set()
     failed = 0
+    ok: list[str] = []
+    blocked: VumBlocked | None = None
+    streak = 0
+    # 조회 주기가 공백 기준보다 길면 매번 넓게(구당 200건) 보게 되므로 기준을 주기보다 넉넉히 잡는다
+    wide_gap = max(gap_min, interval_min * 2)
+    t0 = time.monotonic()
     for code, name in gus:
+        if (ok or failed) and time.monotonic() - t0 > budget_sec:
+            log.warning("밸류맵 조회 시간 %d초 초과 — 남은 구는 다음 회차에", budget_sec)
+            break
+        wide = _stale(ws.get_state(f"vum_ok:{code}"), now_ts, wide_gap)
         try:
-            contents = fetch_gu(code, size)
+            contents = fetch_gu(code, max(size, GAP_SIZE) if wide else size)
+        except VumBlocked as e:
+            blocked = e
+            break   # IP 단위 차단이라 다른 구도 똑같이 막힌다. 더 부르면 차단만 길어진다
         except Exception as e:  # noqa: BLE001
             failed += 1
+            streak += 1
             log.warning("밸류맵 조회 실패 %s(%s): %s", name, code, e)
+            if streak >= MAX_FAIL_STREAK:
+                log.warning("밸류맵 %d구 연속 실패 — 이번 회차 중단", streak)
+                break
             continue
+        streak = 0
+        ok.append(code)
         for g in contents:
             pnu = str(g.get("pnu", ""))
             if not pnu or pnu in found:
@@ -178,18 +252,30 @@ def scan(ws, gus, size: int, now_ts: str, warmup: bool, sleep_sec: float = 1.0) 
             else:
                 new_groups.append(g)
         time.sleep(sleep_sec)
-    if gus and failed == len(gus):
-        raise RuntimeError("밸류맵 전 구 조회 실패")
+    pause_note = ""
+    if blocked:
+        fmt = "%Y-%m-%d %H:%M:%S"
+        until = (datetime.strptime(now_ts, fmt) + timedelta(minutes=block_pause_min)).strftime(fmt)
+        ws.set_state("vum_blocked_until", until)
+        log.error("밸류맵 차단 추정(%s) — %s까지 요청 중단", blocked, until)
+        pause_note = f"밸류맵 차단(HTTP {blocked.status}) — {until[11:16]}까지 쉼"
+    elif failed and not ok:
+        raise RuntimeError(f"밸류맵 조회 실패({failed}구 시도, 성공 0)")
     ws.conn.executemany("INSERT OR IGNORE INTO vum_pnu(pnu, first_seen_at) VALUES (?,?)",
                         [(p, now_ts) for p in found])
     ws.conn.commit()
     queued = 0
-    if not warmup and seeded:
+    if seeded:
         for g in new_groups:
             ws.add_alert("vum_new", str(g["pnu"]), format_message(g), now_ts)
             queued += 1
-    log.info("밸류맵 스캔: 구 %d(실패 %d), 새 주소 %d, 기존 주소(제외) %d, 알림 %d%s%s",
-             len(gus), failed, len(new_groups), skipped_old, queued,
-             " (워밍업)" if warmup else "", "" if seeded else " (시딩 전 — 알림 보류)")
-    return {"vum_new": len(new_groups), "vum_added": 0,
-            "vum_queued": queued, "vum_failed": failed, "vum_seeded": seeded}
+    for code in ok:
+        ws.set_state(f"vum_ok:{code}", now_ts)
+    log.info("밸류맵 스캔: 구 %d(성공 %d, 실패 %d), 새 주소 %d, 기존 주소(제외) %d, 알림 %d%s%s",
+             len(gus), len(ok), failed, len(new_groups), skipped_old, queued,
+             "" if seeded else " (시딩 전 — 알림 보류)", f" ({pause_note})" if pause_note else "")
+    out = {"vum_new": len(new_groups), "vum_added": 0,
+           "vum_queued": queued, "vum_failed": failed, "vum_seeded": seeded}
+    if pause_note:
+        out["vum_error"] = pause_note
+    return out
